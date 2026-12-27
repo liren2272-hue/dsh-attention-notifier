@@ -143,6 +143,10 @@ export function createHarness({ agents = [], webServer = 'default', connection =
         if (typeof sessions.get === 'function') return sessions
         return { get: (id) => (Object.hasOwn(sessions, id) ? { id, log: sessions[id] } : undefined) }
       }
+      // The disposable-timer service, under both names the real host has
+      // used: `timer` (DSH 0.3.x) and `std:timer` (DSH 0.4.x). The plugin
+      // resolves it through get() so one code path serves both generations.
+      if (name === 'timer' || name === 'std:timer') return ctx.timer
       return undefined
     },
   }

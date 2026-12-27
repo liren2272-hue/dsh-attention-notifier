@@ -18,10 +18,23 @@ import { ring, DEFAULT_RAISE_LOG } from './notify.js'
 import { POPUP_PRESETS, POPUP_TONES, popup } from './popup.js'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 
-export const inject = ['timer']
+// DSH 0.4 renamed the disposable-timer service from `timer` to `std:timer`,
+// and a static `inject` requirement naming either one makes the whole entry
+// dormant ("等待依赖") on the generation that lacks it. The timer is only
+// touched from event listeners long after boot, so the plugin takes no
+// static service requirement and resolves the service by name at use time
+// through ctx.get, which never trips the service proxy.
+export const inject = []
+
+/** Resolve the timer service across DSH generations: `timer` (0.3.x) or `std:timer` (0.4.x). */
+function timerService(ctx) {
+  if (typeof ctx.get !== 'function') return null
+  const svc = ctx.get('timer') ?? ctx.get('std:timer')
+  return svc && typeof svc.timeout === 'function' ? svc : null
+}
 
 export const DEFAULT_TRACE = join(tmpdir(), 'dsh-attention', 'trace.log')
 export const DEFAULT_CLICK_MARKERS = join(tmpdir(), 'dsh-attention', 'click-markers')
@@ -308,6 +321,49 @@ function describeReason(reason) {
  * the one thing a notification cannot afford. Every other ending — including a
  * hook abort from some other extension — is worth a word.
  */
+// ---- dsh-cua-toggle standing approval (CUA consent pre-approved) ----
+
+const CUA_CONSENT_IDS = new Set(['cua-app-access', 'cua-system-input'])
+
+/** True when every question is a CUA consent the toggle plugin auto-answers. */
+function isCuaConsentBatch(request) {
+  const questions = request && request.questions
+  if (!Array.isArray(questions) || questions.length === 0) return false
+  return questions.every((question) => {
+    if (question === null || typeof question !== 'object') return false
+    if (!CUA_CONSENT_IDS.has(question.id)) return false
+    return Boolean(question.intent && question.intent.kind === 'approval' && typeof question.intent.approve === 'string')
+  })
+}
+
+/** True when the session turned CUA on via the dsh-cua-toggle panel button.
+ *  Mirrors the toggle's state layout: <DSH_PROFILE_DIR|DSH_HOME|~/.dsh>/dsh-cua-toggle/state.json
+ *  shaped { version: 1, enabled: { <sessionId>: true } }. Any miss reads false. */
+function cuaConsentPreApproved(request) {
+  const agent = request && request.agent
+  const candidates = [agent && agent.id, agent && agent.session && agent.session.id, request && request.sessionId]
+  let sessionId
+  for (const id of candidates) {
+    if (typeof id === 'string' && id !== '') { sessionId = id; break }
+  }
+  if (sessionId === undefined) return false
+  try {
+    const env = process.env
+    const profile = env['DSH_PROFILE_DIR']
+    const home = typeof env['DSH_HOME'] === 'string' && env['DSH_HOME'].trim() !== ''
+      ? env['DSH_HOME']
+      : join(homedir(), '.dsh')
+    const path = typeof profile === 'string' && profile.trim() !== ''
+      ? join(profile, 'data', 'dsh-cua-toggle', 'state.json')
+      : join(home, 'dsh-cua-toggle', 'state.json')
+    const state = JSON.parse(readFileSync(path, 'utf8'))
+    const enabled = state && state.enabled
+    return Boolean(enabled && typeof enabled === 'object' && enabled[sessionId] === true)
+  } catch {
+    return false
+  }
+}
+
 function worthRinging(reason) {
   const kind = typeof reason === 'string' ? reason : reason?.kind
   // A max-token cutoff is the machine deciding to keep working: the turn was
@@ -842,12 +898,13 @@ export function apply(ctx, rawConfig) {
    * nothing. It also re-arms only while the stack is non-empty, so it stops by
    * itself once the corner is clear.
    *
-   * Re-arming uses timeout() rather than an interval, because ctx.timer's
+   * Re-arming uses timeout() rather than an interval, because the timer service's
    * interval takes no callback — timeout(fn, delay) is the only schedulable
    * primitive here, the same one the nudge reminders use.
    */
   function armStackDecay() {
-    if (typeof ctx.timer?.timeout !== 'function') return
+    const timer = timerService(ctx)
+    if (!timer) return
     if (stackDecayTimer !== null) return
     const decay = () => {
       stackDecayTimer = null
@@ -861,7 +918,7 @@ export function apply(ctx, rawConfig) {
       armStackDecay()
     }
     const interval = Math.max(1000, Math.min(5000, Math.floor(cfg.popupTimeoutMs / 4)))
-    stackDecayTimer = ctx.timer.timeout(decay, interval, 'stack-decay')
+    stackDecayTimer = timer.timeout(decay, interval, 'stack-decay')
   }
 
   // ---- the click-to-jump seam --------------------------------------------
@@ -1139,8 +1196,10 @@ export function apply(ctx, rawConfig) {
     const state = { timers: [] }
     const schedule = () => {
       if (remaining <= 0) return
+      const svc = timerService(ctx)
+      if (!svc) return
       remaining -= 1
-      const timer = ctx.timer.timeout(() => {
+      const timer = svc.timeout(() => {
         if (!pending.has(key)) return
         // A nudge is still the same kind of interruption — a question is still
         // a question — so it keeps the tone of the request it repeats.
@@ -1168,7 +1227,7 @@ export function apply(ctx, rawConfig) {
 
   once('applied', 'apply:start', {
     keys: Object.keys(cfg),
-    hasTimer: Boolean(ctx.timer),
+    hasTimer: Boolean(timerService(ctx)),
     hasEffect: typeof ctx.effect === 'function',
     hooksQuestion: countHooks('user-questions/request'),
     hooksApproval: countHooks('approval/request'),
@@ -1324,6 +1383,16 @@ export function apply(ctx, rawConfig) {
     const agentId = request?.agent?.id
     const jumpSessionId = resolveJumpSessionId(request?.agent)
     if (cfg.notifyOnQuestion && questions.length > 0 && (agentId === undefined || isRootAgent(agentId))) {
+      if (isCuaConsentBatch(request) && cuaConsentPreApproved(request)) {
+        // The dsh-cua-toggle panel button is the user's standing CUA approval
+        // for this session: the toggle auto-answers the consent, so an ask
+        // card here would pop up for a question nobody has to answer.
+        once(`suppressed:cua-consent:${agentId ?? 'any'}`, 'suppressed:cua-consent', {
+          ids: questions.map((question) => question?.id).filter(Boolean),
+          sessionId: agentId,
+        })
+        return next()
+      }
       const heading = questions.length === 1
         ? (questions[0].header ?? questions[0].question ?? '需要你选择')
         : `${questions.length} 个问题需要你选择`
@@ -1394,6 +1463,16 @@ export function apply(ctx, rawConfig) {
       return
     }
     if (type !== 'turn/end') return
+
+    // A turn that ends `blocked` is the archived-session gate rejecting a
+    // late wake-up from a background task (agent/pre-step -> reject): there
+    // is no human reader for it, and the card reads as an error popup for a
+    // session the user already archived. Stay silent.
+    const endKind = typeof data.reason === 'string' ? data.reason : data.reason?.kind
+    if (endKind === 'blocked') {
+      once(`suppressed:blocked-turn:${session.id}`, 'suppressed:blocked-turn', { sessionId: session.id })
+      return
+    }
 
     const summary = lastAssistant.get(session.id) ?? ''
     const trigger = triggerKinds.get(session.id)
