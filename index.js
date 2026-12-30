@@ -102,6 +102,15 @@ const DEFAULTS = {
   box: false,
   notifyOnQuestion: true,
   notifyOnApproval: true,
+  // Question timeout auto-skip (ported from dsh-continue-on-truncate v3.6):
+  // when the agent asks via ask_user_question and nobody answers within
+  // questionTimeoutMs, inject a machine message so the turn doesn't hang.
+  // Generic questions are skipped; yes/no or authorization-type questions
+  // are auto-denied (the conservative choice). Cancelled when the question
+  // resolves (abort signal), when the user sends a new message, or when
+  // the agent is disposed.
+  autoSkipOnQuestionTimeout: true,
+  questionTimeoutMs: 1_800_000, // 30 minutes
   notifyOnTurnEnd: true,
   // A turn that was STARTED by something other than the human — another agent
   // message, a schedule, a webhook, a goal resume, a subagent landing, a team
@@ -191,6 +200,7 @@ const BOUNDS = {
   minIntervalMs: [0, 600_000],
   remindEveryMs: [30_000, 3_600_000],
   maxReminders: [0, 10],
+  questionTimeoutMs: [60_000, 86_400_000], // 1 minute to 24 hours
 }
 
 /**
@@ -884,6 +894,67 @@ export function apply(ctx, rawConfig) {
     return ring(settings, headline, body, ctx.logger, tone)
   }
 
+  // ---- question timeout auto-skip (ported from dsh-continue-on-truncate v3.6) ----
+
+  const pendingTimeouts = new Map()
+
+  function isAuthQuestion(questions) {
+    return questions.some((q) => {
+      const text = (q?.question ?? '').toLowerCase()
+      const options = q?.options ?? []
+      const hasYesNo = options.some((opt) =>
+        opt?.label && /是|否|yes|no|授权|不授权|允许|拒绝|confirm|deny|approve/i.test(opt.label)
+      )
+      const hasAuthKeyword = /是否|授权|允许|权限|permission|authorize|auth|confirm/i.test(text)
+      return hasYesNo || hasAuthKeyword
+    })
+  }
+
+  function scheduleQuestionTimeout(agentId, questions, sessionId) {
+    if (!cfg.autoSkipOnQuestionTimeout) return
+    cancelQuestionTimeout(agentId)
+    const svc = timerService(ctx)
+    if (!svc) return
+    const isAuth = isAuthQuestion(questions)
+    const startedAt = now()
+    const timer = svc.timeout(() => {
+      for (const k of [...pendingTimeouts.keys()]) {
+        if (pendingTimeouts.get(k)?.timer === timer) pendingTimeouts.delete(k)
+      }
+      const agent = ctx.get?.('agents')?.get?.(agentId)
+      if (!agent) return
+      const mins = Math.round(cfg.questionTimeoutMs / 60_000)
+      const responseText = isAuth
+        ? `[AUTO-SKIP] 问题超时未回答（${mins}分钟）。该问题涉及是否/授权类选项，已自动选择\"不授权/拒绝\"。`
+        : `[AUTO-SKIP] 问题超时未回答（${mins}分钟）。已自动跳过该问题。`
+      write('qtimeout', { agentId, isAuth, ms: cfg.questionTimeoutMs })
+      if (typeof agent.followup === 'function') {
+        agent.followup({
+          id: 'qtimeout-' + Date.now(),
+          role: 'user',
+          content: responseText,
+          source: { kind: 'dsh-attention-qtimeout' },
+        })
+      } else if (typeof agent.steer === 'function') {
+        agent.steer(responseText)
+      }
+    }, cfg.questionTimeoutMs, 'question-timeout')
+    const record = { timer, isAuth, startedAt }
+    pendingTimeouts.set(agentId, record)
+    if (sessionId && sessionId !== agentId) pendingTimeouts.set(sessionId, record)
+    write('qtimeout:scheduled', { agentId, sessionId, isAuth, ms: cfg.questionTimeoutMs })
+  }
+
+  function cancelQuestionTimeout(key) {
+    const pending = pendingTimeouts.get(key)
+    if (pending) {
+      try { pending.timer() } catch { /* already fired */ }
+      for (const k of [...pendingTimeouts.keys()]) {
+        if (pendingTimeouts.get(k) === pending) pendingTimeouts.delete(k)
+      }
+    }
+  }
+
   /**
    * Arm the stack decay, once, for as long as there is a stack to decay.
    *
@@ -1406,8 +1477,14 @@ export function apply(ctx, rawConfig) {
       trackPending(key, body, 'ask', jumpSessionId)
       request?.signal?.addEventListener?.('abort', () => cancelPending(key), { once: true })
     }
+    // The timeout is a task-recovery mechanism, not a notification: arm it even
+    // when notifyOnQuestion is off (and for subagents). Skip only the CUA
+    // consent batch the toggle already auto-answers — there is no wait to time out.
+    if (agentId !== undefined && questions.length > 0 && !(isCuaConsentBatch(request) && cuaConsentPreApproved(request))) {
+      scheduleQuestionTimeout(agentId, questions, jumpSessionId)
+    }
     return next().finally(() => {
-      if (agentId !== undefined) cancelPending(`question:${agentId}`)
+      if (agentId !== undefined) { cancelPending(`question:${agentId}`); cancelQuestionTimeout(agentId) }
     })
     // prepend: see the block comment on countHooks above.
   }, { prepend: true })
@@ -1460,6 +1537,7 @@ export function apply(ctx, rawConfig) {
       if (typeof kind === 'string' && kind !== '' && !triggerKinds.has(session.id)) {
         triggerKinds.set(session.id, kind)
       }
+      if (kind === 'user' && session.id) cancelQuestionTimeout(session.id)
       return
     }
     if (type !== 'turn/end') return
@@ -1580,6 +1658,7 @@ export function apply(ctx, rawConfig) {
     triggerKinds.delete(agent.id)
     cancelPending(`question:${agent.id}`)
     cancelPending(`approval:${agent.id}`)
+    cancelQuestionTimeout(agent.id)
     // If a subagent was disposed without a clean `subagent/end`, drop it from
     // the live set so its root's next turn/end is not held forever.
     liveSubagents.delete(agent.id)
@@ -1587,5 +1666,6 @@ export function apply(ctx, rawConfig) {
 
   ctx.effect(() => () => {
     for (const key of [...pending.keys()]) cancelPending(key)
+    for (const id of [...pendingTimeouts.keys()]) cancelQuestionTimeout(id)
   })
 }

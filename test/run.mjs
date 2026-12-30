@@ -238,6 +238,100 @@ function decodeTitle(script) {
   check('only the first ring happened', rings.length === 1, `rings=${rings.length}`)
 }
 
+// ---- 5b. question timeout auto-skip (ported from dsh-continue-on-truncate) ----
+
+{
+  const calls = []
+  const agent = { id: 's1', root: true, followup: (message) => calls.push(message) }
+  const { harness } = setup({ agents: [agent], config: { questionTimeoutMs: 60_000 } })
+  const answer = harness.waterfall('user-questions/request', {
+    questions: [{ id: 'q', question: '导出为 PDF 还是 Markdown？' }],
+    agent: { id: 's1' },
+  })
+  const timer = harness.liveTimers().find((t) => t.label === 'question-timeout')
+  check('an open question arms a question timeout', timer !== undefined)
+  check('the timeout waits questionTimeoutMs', timer?.delay === 60_000, String(timer?.delay))
+  timer.fired = true
+  timer.callback()
+  await Promise.resolve()
+  check('the timeout injects a synthetic answer', calls.length === 1, `calls=${calls.length}`)
+  check('the synthetic answer says the question was auto-skipped',
+    String(calls[0]?.content).includes('[AUTO-SKIP]') && String(calls[0]?.content).includes('已自动跳过'),
+    String(calls[0]?.content))
+  check('the synthetic answer carries the qtimeout source kind',
+    calls[0]?.source?.kind === 'dsh-attention-qtimeout', JSON.stringify(calls[0]?.source))
+  harness.settleNext({ answers: [{ id: 'q', selected: ['PDF'] }] })
+  await answer
+}
+
+{
+  const calls = []
+  const agent = { id: 's1', root: true, followup: (message) => calls.push(message) }
+  const { harness } = setup({ agents: [agent] })
+  const answer = harness.waterfall('user-questions/request', {
+    questions: [{ id: 'q', question: '是否允许删除该目录？', options: [{ label: '是' }, { label: '否' }] }],
+    agent: { id: 's1' },
+  })
+  const timer = harness.liveTimers().find((t) => t.label === 'question-timeout')
+  timer.fired = true
+  timer.callback()
+  await Promise.resolve()
+  check('an authorization question is auto-declined on timeout',
+    String(calls[0]?.content).includes('不授权/拒绝'), String(calls[0]?.content))
+  harness.settleNext({ answers: [] })
+  await answer
+}
+
+{
+  const { harness } = setup()
+  const answer = harness.waterfall('user-questions/request', {
+    questions: [{ id: 'q', question: '继续吗？' }],
+    agent: { id: 's1' },
+  })
+  check('the timeout timer is live while the question waits',
+    harness.liveTimers().some((t) => t.label === 'question-timeout'))
+  harness.settleNext({ answers: [{ id: 'q', selected: ['是'] }] })
+  await answer
+  check('answering cancels the question timeout',
+    !harness.liveTimers().some((t) => t.label === 'question-timeout'))
+}
+
+{
+  const { harness } = setup()
+  const answer = harness.waterfall('user-questions/request', {
+    questions: [{ id: 'q', question: '继续吗？' }],
+    agent: { id: 's1' },
+  })
+  harness.emit('session/event', { id: 's1' }, { type: 'user/message', data: { source: { kind: 'user' } } })
+  check('a human message cancels the question timeout',
+    !harness.liveTimers().some((t) => t.label === 'question-timeout'))
+  harness.settleNext({ answers: [] })
+  await answer
+}
+
+{
+  const { harness } = setup()
+  harness.waterfall('user-questions/request', {
+    questions: [{ id: 'q', question: '继续吗？' }],
+    agent: { id: 's1' },
+  })
+  harness.emit('agent/disposed', { agent: { id: 's1' } })
+  check('disposing the agent cancels the question timeout',
+    !harness.liveTimers().some((t) => t.label === 'question-timeout'))
+}
+
+{
+  const { harness } = setup({ config: { autoSkipOnQuestionTimeout: false } })
+  const answer = harness.waterfall('user-questions/request', {
+    questions: [{ id: 'q', question: '继续吗？' }],
+    agent: { id: 's1' },
+  })
+  check('autoSkipOnQuestionTimeout:false arms no timeout',
+    !harness.liveTimers().some((t) => t.label === 'question-timeout'))
+  harness.settleNext({ answers: [] })
+  await answer
+}
+
 // ---- 6. approval rings with the localized reason -------------------------
 
 {

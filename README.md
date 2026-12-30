@@ -17,6 +17,8 @@ DeepSeek Harness 插件：agent 卡在等你决策时、以及任务结束时，
 
 两种情况**不弹结束卡片**，因为它们都不是「任务结束」：机器自己开始的回合（见配置 `exemptExecutionTurns`），以及主智能体只是派发了子任务、子代理还在跑的回合（见配置 `waitPendingDelegates`）。后者要等到子代理结果回传、主智能体当面收尾那一回合才弹。
 
+**问题超时自动跳过**（移植自 dsh-continue-on-truncate v3.6）：一个没人回答的提问会把回合永远挂住。`autoSkipOnQuestionTimeout` 默认开启——问题等待超过 `questionTimeoutMs`（默认 30 分钟）后，插件自动注入一条回答：普通问题自动跳过，授权 / 是否类问题自动选「不授权/拒绝」。提问被回答、用户发来新消息或 agent 被销毁时，计时器立即取消。
+
 **三种色调，各配一种角标字形**（勾 / 感叹号 / 叉）。颜色不是唯一的信号——大约每 12 个男性中有一个分不清这里的蓝和橙——所以每张卡片还带状态词和字形：
 
 | 已完成 | 待你决定 | 出错 |
@@ -99,6 +101,8 @@ git clone https://github.com/liren2272-hue/dsh-attention-notifier.git
 | `box` | `false` | 模态对话框。会把会话卡住，默认关 |
 | `notifyOnQuestion` | `true` | agent 提问时响 |
 | `notifyOnApproval` | `true` | 工具请求批准时响 |
+| `autoSkipOnQuestionTimeout` | `true` | 问题超时未回答时自动注入回答（普通问题跳过，授权/是否类选「不授权/拒绝」），避免回合永远挂起 |
+| `questionTimeoutMs` | `1800000` | 问题超时时间（毫秒），默认 30 分钟；范围 60000–86400000 |
 | `notifyOnTurnEnd` | `true` | 任务结束时响 |
 | `exemptExecutionTurns` | `true` | 由机器触发源（目标续跑、收到任务消息、团队消息、子任务状态、外部事件、自动化任务、后台任务、插件状态、输出达上限后的自动续写）开始的回合不再弹结束卡片；人工输入的回合照旧响。没有任何触发源记录时也照旧响（宁可多响，不可静默） |
 | `waitPendingDelegates` | `true` | 主智能体只是**派发了子任务**就先停下的那回合，不算结束：只要本会话名下还有子代理在跑，就先不弹结束卡片（人还在等它回来）。判定依据双保险——插件自己看到的 `subagent/start`/`subagent/end`，加上宿主注册表里仍在运行的后代。子代理结果回传、主智能体当面收尾的那回合照常弹（那时子代理已结束）。判定不了时仍响（宁可多响，不可静默）。设 `false` 恢复旧行为：确认是根会话就响，哪怕委派还没回来 |

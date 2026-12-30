@@ -114,3 +114,10 @@
         # Set false to disable stacking entirely — every card then sits at the
         # same corner and the newest one hides the rest.
         stack: true
+        # Question timeout auto-skip (ported from dsh-continue-on-truncate).
+        # When a question waits unanswered this long, a synthetic answer is
+        # injected: generic questions are skipped, authorization-style ones are
+        # auto-declined. Cancelled when the question resolves, the human sends
+        # a message, or the agent is disposed.
+        autoSkipOnQuestionTimeout: true
+        questionTimeoutMs: 1800000

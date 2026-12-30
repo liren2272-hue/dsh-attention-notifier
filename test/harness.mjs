@@ -274,7 +274,11 @@ export function createHarness({ agents = [], webServer = 'default', connection =
      * corner, not the question.
      */
     businessTimers() {
-      return this.liveTimers().filter((timer) => timer.label !== 'stack-decay')
+      // 'question-timeout' is the auto-skip timer (index.js scheduleQuestionTimeout):
+      // like stack-decay it is a background mechanism, not a per-question nudge, and
+      // it legitimately stays live while a question is still unanswered. Tests that
+      // exercise the timeout find it by label on liveTimers() instead.
+      return this.liveTimers().filter((timer) => timer.label !== 'stack-decay' && timer.label !== 'question-timeout')
     },
     async fireTimer(index = 0) {
       const timer = this.businessTimers()[index]
